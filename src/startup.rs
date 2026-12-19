@@ -1,0 +1,121 @@
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+};
+use windows::core::{PCWSTR, w};
+
+const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_ENTRY: PCWSTR = w!("fi-tray");
+
+const SETTINGS_KEY: PCWSTR = w!(r"Software\fi-tray");
+const LANG_VALUE: PCWSTR = w!("Language");
+
+pub fn is_enabled() -> bool {
+    // SAFETY: Static NUL-terminated UTF-16 registry key/value names with no output buffer.
+    let err = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_ENTRY, RRF_RT_REG_SZ, None, None, None) };
+    err == ERROR_SUCCESS
+}
+
+pub fn toggle() -> bool {
+    if is_enabled() {
+        // SAFETY: Static NUL-terminated UTF-16 registry key/value names.
+        let err = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_ENTRY) };
+        return err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND;
+    }
+
+    let mut buf = [0u16; 32768];
+    // SAFETY: `buf` is a valid writable UTF-16 buffer for the current module path.
+    let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+    let Some(path) = buf.get(..len).filter(|s| !s.is_empty() && len < buf.len()) else {
+        return false;
+    };
+    let quoted = quote_wide_path(path);
+    let bytes = (quoted.len() * size_of::<u16>()) as u32;
+    // SAFETY: `quoted` is NUL-terminated UTF-16 and `bytes` matches its byte length.
+    let err = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_ENTRY,
+            REG_SZ.0,
+            Some(quoted.as_ptr().cast()),
+            bytes,
+        )
+    };
+    err == ERROR_SUCCESS
+}
+
+fn quote_wide_path(path: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(path.len() + 3);
+    out.push(b'"' as u16);
+    out.extend_from_slice(path);
+    out.push(b'"' as u16);
+    out.push(0);
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Indonesian,
+    English,
+}
+
+impl Language {
+    pub fn load() -> Self {
+        let mut buf = [0u16; 8];
+        let mut bytes = size_of_val(&buf) as u32;
+        // SAFETY: `buf` is writable for `bytes` bytes; names are static NUL-terminated UTF-16.
+        let err = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                SETTINGS_KEY,
+                LANG_VALUE,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if err == ERROR_SUCCESS && buf.starts_with(&[b'e' as u16, b'n' as u16, 0]) {
+            Self::English
+        } else {
+            Self::Indonesian
+        }
+    }
+
+    pub fn switch(&mut self) {
+        let (next, code): (Self, [u16; 3]) = match self {
+            Self::Indonesian => (Self::English, [b'e' as u16, b'n' as u16, 0]),
+            Self::English => (Self::Indonesian, [b'i' as u16, b'd' as u16, 0]),
+        };
+        // SAFETY: `code` is a NUL-terminated UTF-16 string valid for the call duration.
+        let _ = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                SETTINGS_KEY,
+                LANG_VALUE,
+                REG_SZ.0,
+                Some(code.as_ptr().cast()),
+                size_of_val(&code) as u32,
+            )
+        };
+        *self = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_and_terminates_path() -> Result<(), Box<dyn std::error::Error>> {
+        let raw: Vec<u16> = r"D:\Projects\fi-tray\dist\fi-tray.exe".encode_utf16().collect();
+        let quoted = quote_wide_path(&raw);
+        let body = quoted.get(..quoted.len().saturating_sub(1)).ok_or("missing body")?;
+        let text = String::from_utf16_lossy(body);
+        assert_eq!(text, r#""D:\Projects\fi-tray\dist\fi-tray.exe""#);
+        assert_eq!(quoted.last().copied(), Some(0));
+        Ok(())
+    }
+}
