@@ -104,6 +104,7 @@ pub fn run() -> ExitCode {
     let tray = TrayIcon::new(hwnd);
     let monitor = TaskbarMonitor::start(hwnd);
     let language = Language::load();
+    let is_no_sleep = startup::load_no_sleep() && set_no_sleep(true);
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(AppState {
@@ -113,7 +114,7 @@ pub fn run() -> ExitCode {
             latest: Snapshot::default(),
             last_tooltip: String::new(),
             language,
-            is_no_sleep: false,
+            is_no_sleep,
             taskbar_created_msg,
         });
     });
@@ -247,6 +248,7 @@ fn handle_context_menu(hwnd: HWND) {
         CMD_NO_SLEEP => {
             let next = !is_no_sleep;
             if set_no_sleep(next) {
+                startup::save_no_sleep(next);
                 APP.with(|cell| {
                     if let Some(app) = cell.borrow_mut().as_mut() {
                         app.is_no_sleep = next;
